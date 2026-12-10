@@ -1,10 +1,12 @@
 name: Felix AI — Nightly Social Metrics Sync
 
 on:
-  schedule:
-    # 13:30 UTC = 23:00 ACST (Australia/Darwin) every night
-    - cron: '30 13 * * *'
+  # Triggered nightly at 13:30 UTC (23:00 ACST) by Supabase pg_cron + pg_net
   workflow_dispatch:
+
+concurrency:
+  group: felix-sync-social-metrics
+  cancel-in-progress: false
 
 jobs:
   sync-metrics:
