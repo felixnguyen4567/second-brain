@@ -1,10 +1,13 @@
 name: Felix AI — 24/7 Cloud Drip Publisher
 
 on:
-  schedule:
-    # Runs every 15 minutes (works 24/7 even when MacBook is closed/off)
-    - cron: '*/15 * * * *'
+  # Triggered on-time by Supabase pg_cron + pg_net (only when due posts exist)
+  # GitHub Actions native on.schedule was removed due to multi-hour throttling delays.
   workflow_dispatch:
+
+concurrency:
+  group: felix-cloud-publish-queue
+  cancel-in-progress: false
 
 jobs:
   publish-due-posts:
