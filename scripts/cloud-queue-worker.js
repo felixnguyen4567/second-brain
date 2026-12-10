@@ -78,6 +78,7 @@ async function publishFacebookWithFirstComment(job) {
   }
 
   let firstCommentStatus = 'skipped';
+  let firstCommentError = null;
   if (postId && job.first_comment_vi) {
     await sleep(4000);
     try {
@@ -90,13 +91,21 @@ async function publishFacebookWithFirstComment(job) {
         })
       });
       const cData = await cRes.json();
-      firstCommentStatus = cRes.ok && !cData.error ? 'posted' : 'failed';
-    } catch (_) {
+      if (cRes.ok && !cData.error) {
+        firstCommentStatus = 'posted';
+      } else {
+        firstCommentStatus = 'failed';
+        firstCommentError = cData?.error?.message || `HTTP ${cRes.status}`;
+        console.warn(`   ⚠️ FB first comment failed on ${postId}: ${firstCommentError}`);
+      }
+    } catch (err) {
       firstCommentStatus = 'failed';
+      firstCommentError = err.message;
+      console.warn(`   ⚠️ FB first comment error on ${postId}: ${firstCommentError}`);
     }
   }
 
-  return { status: 'published', postId, firstCommentStatus };
+  return { status: 'published', postId, firstCommentStatus, ...(firstCommentError ? { firstCommentError } : {}) };
 }
 
 async function publishInstagram(job) {
