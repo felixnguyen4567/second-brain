@@ -12,6 +12,14 @@ const SUPABASE_URL = (process.env.SUPABASE_URL || '').replace(/\/$/, '');
 const SUPABASE_KEY = process.env.SUPABASE_SERVICE_ROLE_KEY || '';
 const FB_TOKEN = process.env.FB_PAGE_ACCESS_TOKEN || '';
 const THREADS_TOKEN = process.env.THREADS_ACCESS_TOKEN || '';
+const LINKEDIN_TOKEN = process.env.LINKEDIN_ACCESS_TOKEN || '';
+
+function getActiveLinkedInVersion() {
+  // LinkedIn REST API versions are rolling YYYYMM; previous month is always active
+  const d = new Date();
+  d.setUTCMonth(d.getUTCMonth() - 1);
+  return `${d.getUTCFullYear()}${String(d.getUTCMonth() + 1).padStart(2, '0')}`;
+}
 
 if (!SUPABASE_URL || !SUPABASE_KEY) {
   console.error('❌ CRITICAL: SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY are required.');
@@ -95,6 +103,72 @@ async function fetchThreadsMetrics(postId) {
   }
 }
 
+let linkedInScopeWarned = false;
+
+async function fetchLinkedInMetrics(postUrn) {
+  if (!LINKEDIN_TOKEN || !postUrn) return null;
+  const ver = getActiveLinkedInVersion();
+  const headers = {
+    Authorization: `Bearer ${LINKEDIN_TOKEN}`,
+    'Linkedin-Version': ver,
+    'X-Restli-Protocol-Version': '2.0.0'
+  };
+  const encUrn = encodeURIComponent(postUrn);
+  const entityKey = postUrn.includes(':ugcPost:') ? 'ugc' : 'share';
+
+  try {
+    // Primary: Member Creator Post Analytics API (requires r_member_postAnalytics)
+    const queryTypes = ['IMPRESSION', 'REACTION', 'COMMENT', 'RESHARE'];
+    const totals = { IMPRESSION: 0, REACTION: 0, COMMENT: 0, RESHARE: 0 };
+    let analyticsOk = false;
+
+    for (const qt of queryTypes) {
+      const url = `https://api.linkedin.com/rest/memberCreatorPostAnalytics?q=entity&entity=(${entityKey}:${encUrn})&queryType=${qt}`;
+      const res = await fetch(url, { headers });
+      if (res.status === 403) {
+        analyticsOk = false;
+        break;
+      }
+      if (res.ok) {
+        const data = await res.json();
+        totals[qt] = (data.elements || []).reduce((sum, el) => sum + (Number(el.count) || 0), 0);
+        analyticsOk = true;
+      }
+    }
+
+    if (analyticsOk) {
+      return {
+        impressions: totals.IMPRESSION,
+        likes: totals.REACTION,
+        comments: totals.COMMENT,
+        shares: totals.RESHARE
+      };
+    }
+
+    // Fallback: Social Metadata API (requires r_member_social)
+    const metaRes = await fetch(`https://api.linkedin.com/rest/socialMetadata/${encUrn}`, { headers });
+    if (metaRes.ok) {
+      const meta = await metaRes.json();
+      const reactions = Object.values(meta.reactionSummaries || {}).reduce(
+        (sum, r) => sum + (Number(r.count) || 0),
+        0
+      );
+      const comments = Number(meta.commentSummary?.count || meta.commentSummary?.topLevelCount || 0);
+      return { impressions: 0, likes: reactions, comments, shares: 0 };
+    }
+
+    if (metaRes.status === 403 && !linkedInScopeWarned) {
+      linkedInScopeWarned = true;
+      console.warn(
+        '⚠️ LinkedIn metrics skipped (HTTP 403): LINKEDIN_ACCESS_TOKEN lacks Community Management API scopes (r_member_postAnalytics / r_member_social).'
+      );
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
 async function main() {
   const sinceIso = new Date(Date.now() - 14 * 24 * 60 * 60 * 1000).toISOString();
   const jobs = await supaFetch(
@@ -156,6 +230,23 @@ async function main() {
           brand_id: job.brand_id || 'felix-ai',
           platform: 'threads',
           external_post_id: String(results.threads.postId),
+          hook_archetype: job.hook_archetype || 'Standard',
+          ...m,
+          engagement_rate: score
+        });
+      }
+    }
+
+    if (results.li?.postId) {
+      const m = await fetchLinkedInMetrics(results.li.postId);
+      if (m) {
+        const score = m.likes + m.comments * 3 + m.shares * 5;
+        rowsToInsert.push({
+          queue_id: job.id,
+          local_post_id: job.local_post_id,
+          brand_id: job.brand_id || 'felix-ai',
+          platform: 'li',
+          external_post_id: String(results.li.postId),
           hook_archetype: job.hook_archetype || 'Standard',
           ...m,
           engagement_rate: score
