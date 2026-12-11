@@ -142,11 +142,141 @@ async function publishInstagram(job) {
   return { status: 'published', postId: published.id };
 }
 
+async function uploadLinkedInImage(token, personUrn, imageUrl) {
+  let uploadUrl = '';
+  let assetUrn = '';
+
+  // Step 1: Register image upload via LinkedIn Assets API (works with w_member_social)
+  const registerRes = await fetch('https://api.linkedin.com/v2/assets?action=registerUpload', {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${token}`,
+      'X-Restli-Protocol-Version': '2.0.0',
+      'Content-Type': 'application/json'
+    },
+    body: JSON.stringify({
+      registerUploadRequest: {
+        recipes: ['urn:li:digitalmediaRecipe:feedshare-image'],
+        owner: personUrn,
+        serviceRelationships: [
+          {
+            relationshipType: 'OWNER',
+            identifier: 'urn:li:userGeneratedContent'
+          }
+        ]
+      }
+    })
+  });
+
+  if (registerRes.ok) {
+    const registerData = await registerRes.json();
+    const mechanism = registerData?.value?.uploadMechanism || {};
+    const uploadObj =
+      mechanism['com.linkedin.digitalmedia.uploading.MediaUploadHttpRequest'] ||
+      mechanism['com.linkedin.digitalmedia.uploading.MediaUploadMechanism'];
+    uploadUrl = uploadObj?.uploadUrl || '';
+    assetUrn = registerData?.value?.asset || '';
+  }
+
+  // Fallback: LinkedIn modern REST Images API
+  if (!uploadUrl || !assetUrn) {
+    const d = new Date();
+    d.setUTCMonth(d.getUTCMonth() - 1);
+    const liVer = `${d.getUTCFullYear()}${String(d.getUTCMonth() + 1).padStart(2, '0')}`;
+    const modernRes = await fetch('https://api.linkedin.com/rest/images?action=initializeUpload', {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${token}`,
+        'X-Restli-Protocol-Version': '2.0.0',
+        'Content-Type': 'application/json',
+        'LinkedIn-Version': liVer
+      },
+      body: JSON.stringify({ initializeUploadRequest: { owner: personUrn } })
+    });
+    if (!modernRes.ok) {
+      const errTxt = await modernRes.text().catch(() => '');
+      throw new Error(`LinkedIn registerUpload failed: HTTP ${registerRes.status} / REST HTTP ${modernRes.status} ${errTxt.slice(0, 120)}`);
+    }
+    const modernData = await modernRes.json();
+    uploadUrl = modernData?.value?.uploadUrl || '';
+    assetUrn = modernData?.value?.image || '';
+  }
+
+  if (!uploadUrl || !assetUrn) {
+    throw new Error('LinkedIn registerUpload returned empty uploadUrl or assetUrn');
+  }
+
+  // Step 2: Download public cover image from Supabase Storage
+  const imgRes = await fetch(imageUrl);
+  if (!imgRes.ok) {
+    throw new Error(`Failed to fetch cover image (${imgRes.status}): ${imageUrl}`);
+  }
+  const imgBuf = Buffer.from(await imgRes.arrayBuffer());
+  if (imgBuf.length < 1024) {
+    throw new Error(`Cover image too small (${imgBuf.length} bytes): ${imageUrl}`);
+  }
+
+  // Step 3: PUT image binary to LinkedIn uploadUrl
+  const uploadRes = await fetch(uploadUrl, {
+    method: 'PUT',
+    headers: {
+      Authorization: `Bearer ${token}`,
+      'Content-Type': 'application/octet-stream'
+    },
+    body: imgBuf
+  });
+  if (!uploadRes.ok) {
+    const errTxt = await uploadRes.text().catch(() => '');
+    throw new Error(`LinkedIn image binary PUT failed HTTP ${uploadRes.status}: ${errTxt.slice(0, 120)}`);
+  }
+
+  // Give LinkedIn's asset pipeline a moment to mark the asset READY
+  await sleep(1500);
+  return assetUrn;
+}
+
 async function publishLinkedIn(job) {
   const token = process.env.LINKEDIN_ACCESS_TOKEN;
   const personUrn = process.env.LINKEDIN_PERSON_URN;
   if (!token || !personUrn) return { status: 'skipped', reason: 'Missing LINKEDIN_ACCESS_TOKEN/LINKEDIN_PERSON_URN' };
   if (!job.content_li) return { status: 'skipped', reason: 'Empty LinkedIn content' };
+
+  const imageUrl = job.cover_en_url || job.cover_vi_url;
+  let assetUrn = null;
+  let imageWarning = null;
+
+  if (imageUrl) {
+    try {
+      assetUrn = await uploadLinkedInImage(token, personUrn, imageUrl);
+    } catch (err) {
+      imageWarning = err.message;
+      console.warn(`   ⚠️ LinkedIn image upload failed for Job #${job.id}, falling back: ${err.message}`);
+    }
+  }
+
+  const shareContent = {
+    shareCommentary: { text: job.content_li },
+    shareMediaCategory: assetUrn ? 'IMAGE' : job.source_url ? 'ARTICLE' : 'NONE'
+  };
+
+  if (assetUrn) {
+    shareContent.media = [
+      {
+        status: 'READY',
+        description: { text: (job.title || 'Felix AI Tech Briefing').slice(0, 200) },
+        media: assetUrn,
+        title: { text: (job.title || 'Felix AI Tech Briefing').slice(0, 120) }
+      }
+    ];
+  } else if (job.source_url) {
+    shareContent.media = [
+      {
+        status: 'READY',
+        originalUrl: job.source_url,
+        title: { text: (job.title || 'Felix AI Tech Briefing').slice(0, 120) }
+      }
+    ];
+  }
 
   const res = await fetch('https://api.linkedin.com/v2/ugcPosts', {
     method: 'POST',
@@ -159,28 +289,20 @@ async function publishLinkedIn(job) {
       author: personUrn,
       lifecycleState: 'PUBLISHED',
       specificContent: {
-        'com.linkedin.ugc.ShareContent': {
-          shareCommentary: { text: job.content_li },
-          shareMediaCategory: job.source_url ? 'ARTICLE' : 'NONE',
-          ...(job.source_url
-            ? {
-                media: [
-                  {
-                    status: 'READY',
-                    originalUrl: job.source_url,
-                    title: { text: job.title.slice(0, 120) }
-                  }
-                ]
-              }
-            : {})
-        }
+        'com.linkedin.ugc.ShareContent': shareContent
       },
       visibility: { 'com.linkedin.ugc.MemberNetworkVisibility': 'PUBLIC' }
     })
   });
   const data = await res.json().catch(() => ({}));
   if (!res.ok) throw new Error(`LinkedIn failed HTTP ${res.status}: ${JSON.stringify(data).slice(0, 200)}`);
-  return { status: 'published', postId: data.id || res.headers.get('x-restli-id') || 'ok' };
+  return {
+    status: 'published',
+    postId: data.id || res.headers.get('x-restli-id') || 'ok',
+    mediaType: shareContent.shareMediaCategory,
+    ...(assetUrn ? { assetUrn } : {}),
+    ...(imageWarning ? { imageWarning } : {})
+  };
 }
 
 async function publishThreads(job) {
